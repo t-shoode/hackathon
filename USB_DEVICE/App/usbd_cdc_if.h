@@ -2,8 +2,7 @@
 /**
   ******************************************************************************
   * @file           : usbd_cdc_if.h
-  * @version        : v1.0_Cube
-  * @brief          : Header for usbd_cdc_if.c file.
+  * @brief          : Custom HID transport declarations used by the app layer.
   ******************************************************************************
   * @attention
   *
@@ -18,116 +17,106 @@
   */
 /* USER CODE END Header */
 
-/* Define to prevent recursive inclusion -------------------------------------*/
-
 #ifndef __USBD_CDC_IF_H__
 #define __USBD_CDC_IF_H__
 
 #ifdef __cplusplus
- extern "C" {
+extern "C" {
 #endif
 
 /* Includes ------------------------------------------------------------------*/
-#include "usbd_cdc.h"
+#include "usbd_ioreq.h"
 
 /* USER CODE BEGIN INCLUDE */
 
 /* USER CODE END INCLUDE */
 
-/** @addtogroup STM32_USB_OTG_DEVICE_LIBRARY
-  * @brief For Usb device.
-  * @{
-  */
-
-/** @defgroup USBD_CDC_IF USBD_CDC_IF
-  * @brief Usb VCP device module
-  * @{
-  */
-
-/** @defgroup USBD_CDC_IF_Exported_Defines USBD_CDC_IF_Exported_Defines
-  * @brief Defines.
-  * @{
-  */
-/* Define size for the receive and transmit buffer over CDC */
-#define APP_RX_DATA_SIZE  2048
-#define APP_TX_DATA_SIZE  2048
 /* USER CODE BEGIN EXPORTED_DEFINES */
-
+#define CUSTOM_HID_REPORT_SIZE                       64U
+#define CUSTOM_HID_EPIN_ADDR                         0x81U
+#define CUSTOM_HID_EPIN_SIZE                         CUSTOM_HID_REPORT_SIZE
+#define CUSTOM_HID_EPOUT_ADDR                        0x01U
+#define CUSTOM_HID_EPOUT_SIZE                        CUSTOM_HID_REPORT_SIZE
+#define USB_CUSTOM_HID_CONFIG_DESC_SIZ               41U
+#define USB_CUSTOM_HID_DESC_SIZ                      9U
+#define CUSTOM_HID_HS_BINTERVAL                      0x05U
+#define CUSTOM_HID_FS_BINTERVAL                      0x05U
+#define USBD_CUSTOMHID_OUTREPORT_BUF_SIZE            CUSTOM_HID_EPOUT_SIZE
+#define USBD_CUSTOM_HID_REPORT_DESC_SIZE             27U
+#define USBD_CUSTOMHID_REPORT_BUFFER_EVENT_ENABLED
 /* USER CODE END EXPORTED_DEFINES */
 
-/**
-  * @}
-  */
+#define CUSTOM_HID_DESCRIPTOR_TYPE                   0x21U
+#define CUSTOM_HID_REPORT_DESC                       0x22U
 
-/** @defgroup USBD_CDC_IF_Exported_Types USBD_CDC_IF_Exported_Types
-  * @brief Types.
-  * @{
-  */
+#define CUSTOM_HID_REQ_SET_PROTOCOL                  0x0BU
+#define CUSTOM_HID_REQ_GET_PROTOCOL                  0x03U
+#define CUSTOM_HID_REQ_SET_IDLE                      0x0AU
+#define CUSTOM_HID_REQ_GET_IDLE                      0x02U
+#define CUSTOM_HID_REQ_SET_REPORT                    0x09U
+#define CUSTOM_HID_REQ_GET_REPORT                    0x01U
 
-/* USER CODE BEGIN EXPORTED_TYPES */
+typedef enum
+{
+  CUSTOM_HID_IDLE = 0U,
+  CUSTOM_HID_BUSY,
+} CUSTOM_HID_StateTypeDef;
 
-/* USER CODE END EXPORTED_TYPES */
+typedef struct _USBD_CUSTOM_HID_Itf
+{
+  uint8_t *pReport;
+  int8_t (*Init)(void);
+  int8_t (*DeInit)(void);
+  int8_t (*OutEvent)(uint8_t *report_buffer);
+} USBD_CUSTOM_HID_ItfTypeDef;
 
-/**
-  * @}
-  */
+typedef struct
+{
+  uint8_t Report_buf[USBD_CUSTOMHID_OUTREPORT_BUF_SIZE];
+  uint32_t Protocol;
+  uint32_t IdleState;
+  uint32_t AltSetting;
+  uint32_t IsReportAvailable;
+  CUSTOM_HID_StateTypeDef state;
+} USBD_CUSTOM_HID_HandleTypeDef;
 
-/** @defgroup USBD_CDC_IF_Exported_Macros USBD_CDC_IF_Exported_Macros
-  * @brief Aliases.
-  * @{
-  */
+typedef struct
+{
+  uint8_t bLength;
+  uint8_t bDescriptorTypeCHID;
+  uint16_t bcdCUSTOM_HID;
+  uint8_t bCountryCode;
+  uint8_t bNumDescriptors;
+  uint8_t bDescriptorType;
+  uint16_t wItemLength;
+} __PACKED USBD_DescTypeDef;
 
-/* USER CODE BEGIN EXPORTED_MACRO */
+extern USBD_ClassTypeDef USBD_CUSTOM_HID;
+#define USBD_CUSTOM_HID_CLASS &USBD_CUSTOM_HID
 
-/* USER CODE END EXPORTED_MACRO */
+extern USBD_CUSTOM_HID_ItfTypeDef USBD_CustomHID_fops_FS;
 
-/**
-  * @}
-  */
+#ifdef USE_USBD_COMPOSITE
+uint8_t USBD_CUSTOM_HID_SendReport(USBD_HandleTypeDef *pdev,
+                                   uint8_t *report,
+                                   uint16_t len,
+                                   uint8_t ClassId);
+#else
+uint8_t USBD_CUSTOM_HID_SendReport(USBD_HandleTypeDef *pdev,
+                                   uint8_t *report,
+                                   uint16_t len);
+#endif /* USE_USBD_COMPOSITE */
 
-/** @defgroup USBD_CDC_IF_Exported_Variables USBD_CDC_IF_Exported_Variables
-  * @brief Public variables.
-  * @{
-  */
+uint8_t USBD_CUSTOM_HID_ReceivePacket(USBD_HandleTypeDef *pdev);
+uint8_t USBD_CUSTOM_HID_RegisterInterface(USBD_HandleTypeDef *pdev,
+                                          USBD_CUSTOM_HID_ItfTypeDef *fops);
 
-/** CDC Interface callback. */
-extern USBD_CDC_ItfTypeDef USBD_Interface_fops_FS;
-
-/* USER CODE BEGIN EXPORTED_VARIABLES */
-
-/* USER CODE END EXPORTED_VARIABLES */
-
-/**
-  * @}
-  */
-
-/** @defgroup USBD_CDC_IF_Exported_FunctionsPrototype USBD_CDC_IF_Exported_FunctionsPrototype
-  * @brief Public functions declaration.
-  * @{
-  */
-
-uint8_t CDC_Transmit_FS(uint8_t* Buf, uint16_t Len);
-
-/* USER CODE BEGIN EXPORTED_FUNCTIONS */
+/* Compatibility wrappers used by the existing app logic. */
+uint8_t CDC_Transmit_FS(uint8_t *Buf, uint16_t Len);
 uint8_t CDC_ReadLine(char *Buf, uint16_t MaxLen);
-
-/* USER CODE END EXPORTED_FUNCTIONS */
-
-/**
-  * @}
-  */
-
-/**
-  * @}
-  */
-
-/**
-  * @}
-  */
 
 #ifdef __cplusplus
 }
 #endif
 
 #endif /* __USBD_CDC_IF_H__ */
-
