@@ -37,7 +37,9 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define GATE_TIME_COUNT     3U
-#define BUTTON_DEBOUNCE_MS  200U
+#define BUTTON_DEBOUNCE_MS  50U
+#define BUTTON_DEBUG_LED_MS 120U
+#define REF_INPUT_HZ        10000000U
 
 /* USER CODE END PD */
 
@@ -55,9 +57,17 @@ TIM_HandleTypeDef htim5;
 static const uint32_t kGateTimeMs[GATE_TIME_COUNT] = {100U, 1000U, 10000U};
 static const char *kGateTimeLabel[GATE_TIME_COUNT] = {"0.1s", "1s", "10s"};
 
-static volatile uint8_t gButtonPressed = 0U;
+static volatile uint8_t gButtonPressedEvent = 0U;
+static volatile uint8_t gButtonEdgePending = 0U;
 static uint8_t gGateIndex = 1U;
-static uint32_t gLastButtonTick = 0U;
+static volatile GPIO_PinState gButtonRawState = GPIO_PIN_RESET;
+static volatile GPIO_PinState gButtonCandidateState = GPIO_PIN_RESET;
+static GPIO_PinState gButtonStableState = GPIO_PIN_RESET;
+static GPIO_PinState gButtonReleasedState = GPIO_PIN_RESET;
+static volatile uint32_t gButtonEdgeTick = 0U;
+static volatile uint32_t gButtonIrqCount = 0U;
+static uint8_t gButtonDebugLedOn = 0U;
+static uint32_t gButtonDebugLedTick = 0U;
 static uint32_t gLastSampleTick = 0U;
 static uint32_t gLastReportTick = 0U;
 static uint32_t gPrevDutCount = 0U;
@@ -67,6 +77,7 @@ static uint32_t gMeasuredFrequencyHz = 0U;
 static uint32_t gMeasurementCount = 0U;
 static uint32_t gInvalidWindowCount = 0U;
 static uint32_t gUsbBusyCount = 0U;
+static uint8_t gMeasurementReady = 1U;
 
 /* USER CODE END PV */
 
@@ -77,11 +88,11 @@ static void MX_TIM2_Init(void);
 static void MX_TIM4_Init(void);
 static void MX_TIM5_Init(void);
 /* USER CODE BEGIN PFP */
-static uint32_t TIM5_GetClockHz(void);
 static HAL_StatusTypeDef TIM2_ConfigExternalClock(void);
-static HAL_StatusTypeDef TIM5_ConfigFreeRunning(void);
 static void ApplyGateSelection(uint8_t gateIndex);
 static void UpdateGateLedLegend(void);
+static void ProcessButtonDebounce(uint32_t nowMs);
+static void UpdateButtonDebugLed(uint32_t nowMs);
 static void HandleButtonGateChange(void);
 static void HandlePcCommand(void);
 static void RunMeasurementWindow(uint32_t nowMs);
@@ -95,21 +106,6 @@ static void PrintStartupBanner(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-static uint32_t TIM5_GetClockHz(void)
-{
-  RCC_ClkInitTypeDef clkInit = {0};
-  uint32_t flashLatency = 0U;
-  uint32_t pclk1 = HAL_RCC_GetPCLK1Freq();
-
-  HAL_RCC_GetClockConfig(&clkInit, &flashLatency);
-  if (clkInit.APB1CLKDivider == RCC_HCLK_DIV1)
-  {
-    return pclk1;
-  }
-
-  return pclk1 * 2U;
-}
-
 static HAL_StatusTypeDef TIM2_ConfigExternalClock(void)
 {
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
@@ -120,16 +116,6 @@ static HAL_StatusTypeDef TIM2_ConfigExternalClock(void)
   sClockSourceConfig.ClockFilter = 0U;
 
   return HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig);
-}
-
-static HAL_StatusTypeDef TIM5_ConfigFreeRunning(void)
-{
-  TIM_SlaveConfigTypeDef sSlaveConfig = {0};
-
-  sSlaveConfig.SlaveMode = TIM_SLAVEMODE_DISABLE;
-  sSlaveConfig.InputTrigger = TIM_TS_ITR0;
-
-  return HAL_TIM_SlaveConfigSynchro(&htim5, &sSlaveConfig);
 }
 
 static void UpdateGateLedLegend(void)
@@ -227,29 +213,81 @@ static void PrintStartupBanner(void)
                  "\r\nReciprocal counter ready. ref=%lu Hz, DUT=PA5\r\n",
                  (unsigned long)gRefTimerHz);
   SendTerminalText(line);
-  SendTerminalText("LED legend: PD12=0.1s PD13=1s PD14=10s. PC cmds: g0.1 g1 g10 status help\r\n");
+  SendTerminalText("USER USB commands: g0.1 | g1 | g10 | gate 0.1 | gate 1 | gate 10 | status | help\r\n");
+  SendTerminalText("LED legend: PD12=0.1s PD13=1s PD14=10s.\r\n");
 }
 
-static void HandleButtonGateChange(void)
+static void ProcessButtonDebounce(uint32_t nowMs)
 {
-  char line[64];
-  uint8_t nextGate = 0U;
+  GPIO_PinState sampledState = GPIO_PIN_RESET;
 
-  if (gButtonPressed == 0U)
+  if (gButtonEdgePending == 0U)
   {
     return;
   }
 
-  gButtonPressed = 0U;
+  if ((uint32_t)(nowMs - gButtonEdgeTick) < BUTTON_DEBOUNCE_MS)
+  {
+    return;
+  }
+
+  sampledState = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0);
+  gButtonRawState = sampledState;
+
+  if (sampledState != gButtonCandidateState)
+  {
+    gButtonCandidateState = sampledState;
+    gButtonEdgeTick = nowMs;
+    return;
+  }
+
+  gButtonEdgePending = 0U;
+  if (sampledState == gButtonStableState)
+  {
+    return;
+  }
+
+  gButtonStableState = sampledState;
+  if (gButtonStableState != gButtonReleasedState)
+  {
+    gButtonPressedEvent = 1U;
+    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_15, GPIO_PIN_SET);
+    gButtonDebugLedOn = 1U;
+    gButtonDebugLedTick = nowMs;
+  }
+}
+
+static void UpdateButtonDebugLed(uint32_t nowMs)
+{
+  if (gButtonDebugLedOn == 0U)
+  {
+    return;
+  }
+
+  if ((uint32_t)(nowMs - gButtonDebugLedTick) >= BUTTON_DEBUG_LED_MS)
+  {
+    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_15, GPIO_PIN_RESET);
+    gButtonDebugLedOn = 0U;
+  }
+}
+
+static void HandleButtonGateChange(void)
+{
+  uint8_t nextGate = 0U;
+
+  if (gButtonPressedEvent == 0U)
+  {
+    return;
+  }
+
+  gButtonPressedEvent = 0U;
   nextGate = (uint8_t)(gGateIndex + 1U);
   if (nextGate >= GATE_TIME_COUNT)
   {
     nextGate = 0U;
   }
-  ApplyGateSelection(nextGate);
 
-  (void)snprintf(line, sizeof(line), "[BTN] gate=%s\r\n", kGateTimeLabel[gGateIndex]);
-  SendTerminalText(line);
+  ApplyGateSelection(nextGate);
 }
 
 static void HandlePcCommand(void)
@@ -265,17 +303,20 @@ static void HandlePcCommand(void)
   TrimInPlace(cmd);
   ToLowerInPlace(cmd);
 
-  if ((strcmp(cmd, "g0.1") == 0) || (strcmp(cmd, "gate 0.1") == 0) || (strcmp(cmd, "gate=0.1") == 0))
+  if ((strcmp(cmd, "g0.1") == 0) || (strcmp(cmd, "gate 0.1") == 0) || (strcmp(cmd, "gate=0.1") == 0) ||
+      (strcmp(cmd, "gate 0.1s") == 0) || (strcmp(cmd, "gate=0.1s") == 0))
   {
     ApplyGateSelection(0U);
     SendTerminalText("[PC] gate=0.1s\r\n");
   }
-  else if ((strcmp(cmd, "g1") == 0) || (strcmp(cmd, "gate 1") == 0) || (strcmp(cmd, "gate=1") == 0))
+  else if ((strcmp(cmd, "g1") == 0) || (strcmp(cmd, "gate 1") == 0) || (strcmp(cmd, "gate=1") == 0) ||
+           (strcmp(cmd, "gate 1s") == 0) || (strcmp(cmd, "gate=1s") == 0))
   {
     ApplyGateSelection(1U);
     SendTerminalText("[PC] gate=1s\r\n");
   }
-  else if ((strcmp(cmd, "g10") == 0) || (strcmp(cmd, "gate 10") == 0) || (strcmp(cmd, "gate=10") == 0))
+  else if ((strcmp(cmd, "g10") == 0) || (strcmp(cmd, "gate 10") == 0) || (strcmp(cmd, "gate=10") == 0) ||
+           (strcmp(cmd, "gate 10s") == 0) || (strcmp(cmd, "gate=10s") == 0))
   {
     ApplyGateSelection(2U);
     SendTerminalText("[PC] gate=10s\r\n");
@@ -294,7 +335,7 @@ static void HandlePcCommand(void)
   }
   else if ((strcmp(cmd, "help") == 0) || (strcmp(cmd, "?") == 0))
   {
-    SendTerminalText("Commands: g0.1 | g1 | g10 | status | help\r\n");
+    SendTerminalText("Commands: g0.1 | g1 | g10 | gate 0.1 | gate 1 | gate 10 | status | help\r\n");
   }
   else if (cmd[0] != '\0')
   {
@@ -348,7 +389,6 @@ static void ReportMeasurement(uint32_t nowMs)
   }
 
   gLastReportTick = nowMs;
-  HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_15);
 
   (void)snprintf(line,
                  sizeof(line),
@@ -399,26 +439,41 @@ int main(void)
   /* USER CODE BEGIN 2 */
   if (TIM2_ConfigExternalClock() != HAL_OK)
   {
-    Error_Handler();
-  }
-
-  if (TIM5_ConfigFreeRunning() != HAL_OK)
-  {
-    Error_Handler();
+    gMeasurementReady = 0U;
   }
 
   if (HAL_TIM_Base_Start(&htim2) != HAL_OK)
   {
-    Error_Handler();
+    gMeasurementReady = 0U;
   }
 
   if (HAL_TIM_Base_Start(&htim5) != HAL_OK)
   {
-    Error_Handler();
+    gMeasurementReady = 0U;
   }
 
-  gRefTimerHz = TIM5_GetClockHz();
-  ApplyGateSelection(1U);
+  if (gMeasurementReady != 0U)
+  {
+    gRefTimerHz = REF_INPUT_HZ;
+    ApplyGateSelection(1U);
+  }
+  else
+  {
+    gRefTimerHz = 0U;
+    SendTerminalText("\r\n[WARN] Measurement timers failed init. USB console only.\r\n");
+  }
+
+  gButtonRawState = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0);
+  gButtonCandidateState = gButtonRawState;
+  gButtonStableState = gButtonRawState;
+  gButtonReleasedState = gButtonRawState;
+  gButtonEdgeTick = HAL_GetTick();
+  gButtonEdgePending = 0U;
+  gButtonPressedEvent = 0U;
+  gButtonIrqCount = 0U;
+  gButtonDebugLedOn = 0U;
+  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_15, GPIO_PIN_RESET);
+
   gLastReportTick = HAL_GetTick();
   PrintStartupBanner();
 
@@ -433,10 +488,16 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    HandleButtonGateChange();
+    ProcessButtonDebounce(nowMs);
+    UpdateButtonDebugLed(nowMs);
     HandlePcCommand();
-    RunMeasurementWindow(nowMs);
-    ReportMeasurement(nowMs);
+
+    if (gMeasurementReady != 0U)
+    {
+      HandleButtonGateChange();
+      RunMeasurementWindow(nowMs);
+      ReportMeasurement(nowMs);
+    }
   }
   /* USER CODE END 3 */
 }
@@ -459,10 +520,10 @@ void SystemClock_Config(void)
   * in the RCC_OscInitTypeDef structure.
   */
   RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
-  RCC_OscInitStruct.HSEState = RCC_HSE_BYPASS;
+  RCC_OscInitStruct.HSEState = RCC_HSE_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
-  RCC_OscInitStruct.PLL.PLLM = 5;
+  RCC_OscInitStruct.PLL.PLLM = 4;
   RCC_OscInitStruct.PLL.PLLN = 96;
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
   RCC_OscInitStruct.PLL.PLLQ = 4;
@@ -605,7 +666,6 @@ static void MX_TIM5_Init(void)
 
   /* USER CODE END TIM5_Init 0 */
 
-  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_SlaveConfigTypeDef sSlaveConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
 
@@ -622,13 +682,10 @@ static void MX_TIM5_Init(void)
   {
     Error_Handler();
   }
-  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim5, &sClockSourceConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sSlaveConfig.SlaveMode = TIM_SLAVEMODE_GATED;
-  sSlaveConfig.InputTrigger = TIM_TS_ITR0;
+  sSlaveConfig.SlaveMode = TIM_SLAVEMODE_EXTERNAL1;
+  sSlaveConfig.InputTrigger = TIM_TS_TI2FP2;
+  sSlaveConfig.TriggerPolarity = TIM_TRIGGERPOLARITY_RISING;
+  sSlaveConfig.TriggerFilter = 0;
   if (HAL_TIM_SlaveConfigSynchro(&htim5, &sSlaveConfig) != HAL_OK)
   {
     Error_Handler();
@@ -668,7 +725,7 @@ static void MX_GPIO_Init(void)
 
   /*Configure GPIO pin : PA0 */
   GPIO_InitStruct.Pin = GPIO_PIN_0;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING_FALLING;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
@@ -682,27 +739,22 @@ static void MX_GPIO_Init(void)
   /* USER CODE BEGIN MX_GPIO_Init_2 */
   HAL_NVIC_SetPriority(EXTI0_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(EXTI0_IRQn);
-
   /* USER CODE END MX_GPIO_Init_2 */
 }
 
 /* USER CODE BEGIN 4 */
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
-  uint32_t nowMs = HAL_GetTick();
-
   if (GPIO_Pin != GPIO_PIN_0)
   {
     return;
   }
 
-  if ((uint32_t)(nowMs - gLastButtonTick) < BUTTON_DEBOUNCE_MS)
-  {
-    return;
-  }
-
-  gLastButtonTick = nowMs;
-  gButtonPressed = 1U;
+  gButtonIrqCount++;
+  gButtonRawState = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0);
+  gButtonCandidateState = gButtonRawState;
+  gButtonEdgeTick = HAL_GetTick();
+  gButtonEdgePending = 1U;
 }
 
 /* USER CODE END 4 */

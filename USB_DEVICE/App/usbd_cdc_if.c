@@ -160,6 +160,7 @@ static int8_t CDC_Init_FS(void)
   /* Set Application Buffers */
   USBD_CDC_SetTxBuffer(&hUsbDeviceFS, UserTxBufferFS, 0);
   USBD_CDC_SetRxBuffer(&hUsbDeviceFS, UserRxBufferFS);
+  USBD_CDC_ReceivePacket(&hUsbDeviceFS);
   return (USBD_OK);
   /* USER CODE END 3 */
 }
@@ -333,29 +334,6 @@ uint8_t CDC_Transmit_FS(uint8_t* Buf, uint16_t Len)
   return result;
 }
 
-uint8_t CDC_ReadLine(char *Buf, uint16_t MaxLen)
-{
-  uint16_t copyLen = 0U;
-
-  if ((Buf == NULL) || (MaxLen == 0U) || (CdcCmdReady == 0U))
-  {
-    return 0U;
-  }
-
-  copyLen = CdcCmdLen;
-  if (copyLen >= MaxLen)
-  {
-    copyLen = MaxLen - 1U;
-  }
-
-  (void)memcpy(Buf, CdcCmdBuffer, copyLen);
-  Buf[copyLen] = '\0';
-
-  CdcCmdLen = 0U;
-  CdcCmdReady = 0U;
-  return 1U;
-}
-
 /**
   * @brief  CDC_TransmitCplt_FS
   *         Data transmitted callback
@@ -380,6 +358,28 @@ static int8_t CDC_TransmitCplt_FS(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
 }
 
 /* USER CODE BEGIN PRIVATE_FUNCTIONS_IMPLEMENTATION */
+uint8_t CDC_ReadLine(char *Buf, uint16_t MaxLen)
+{
+  uint16_t copyLen = 0U;
+
+  if ((Buf == NULL) || (MaxLen == 0U) || (CdcCmdReady == 0U))
+  {
+    return 0U;
+  }
+
+  copyLen = CdcCmdLen;
+  if (copyLen >= MaxLen)
+  {
+    copyLen = (uint16_t)(MaxLen - 1U);
+  }
+
+  (void)memcpy(Buf, CdcCmdBuffer, copyLen);
+  Buf[copyLen] = '\0';
+
+  CdcCmdLen = 0U;
+  CdcCmdReady = 0U;
+  return 1U;
+}
 
 /* USER CODE END PRIVATE_FUNCTIONS_IMPLEMENTATION */
 
