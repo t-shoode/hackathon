@@ -53,8 +53,7 @@ typedef enum
 #define AUTO_EVAL_PERIOD_MS 200U
 #define AUTO_TO_DIVIDER_HYST 2U
 #define AUTO_TO_DIRECT_HYST  3U
-#define AUTO_DIVIDER_MIN_UPDATES 6U
-#define AUTO_DIVIDER_MAX_UPDATES 14U
+#define AUTO_DIVIDER_MIN_UPDATES 1U
 #define GATE_BUTTON_DEBOUNCE_MS 30U
 
 /* USER CODE END PD */
@@ -234,7 +233,7 @@ static void UpdateTim2ClockAutoMode(uint32_t nowMs)
   deltaUpdates = updateCount - gLastTim4UpdateCount;
   gLastTim4UpdateCount = updateCount;
 
-  if ((deltaUpdates >= AUTO_DIVIDER_MIN_UPDATES) && (deltaUpdates <= AUTO_DIVIDER_MAX_UPDATES))
+  if (deltaUpdates >= AUTO_DIVIDER_MIN_UPDATES)
   {
     if (gAutoDividerScore < 0xFFU)
     {
