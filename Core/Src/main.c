@@ -31,6 +31,17 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef struct
+{
+  uint16_t len;
+  uint8_t payload[CUSTOM_HID_REPORT_SIZE];
+} UsbTxChunk_t;
+
+typedef enum
+{
+  TIM2_CLOCK_PATH_DIRECT = 0U,
+  TIM2_CLOCK_PATH_DIVIDER = 1U
+} Tim2ClockPath_t;
 
 /* USER CODE END PTD */
 
@@ -38,6 +49,12 @@
 /* USER CODE BEGIN PD */
 #define GATE_TIME_COUNT 3U
 #define REF_INPUT_HZ    10000000U
+#define TX_QUEUE_DEPTH  32U
+#define AUTO_EVAL_PERIOD_MS 200U
+#define AUTO_TO_DIVIDER_HYST 2U
+#define AUTO_TO_DIRECT_HYST  3U
+#define AUTO_DIVIDER_MIN_UPDATES 6U
+#define AUTO_DIVIDER_MAX_UPDATES 14U
 
 /* USER CODE END PD */
 
@@ -65,7 +82,26 @@ static uint32_t gMeasuredFrequencyHz = 0U;
 static uint32_t gMeasurementCount = 0U;
 static uint32_t gInvalidWindowCount = 0U;
 static uint32_t gUsbBusyCount = 0U;
+static uint32_t gTxDropCount = 0U;
+static uint32_t gClockSwitchCount = 0U;
+static uint32_t gSampleSequence = 0U;
+static uint32_t gLastMeasurementTick = 0U;
+static uint32_t gLastAutoEvalTick = 0U;
+static uint32_t gLastTim4UpdateCount = 0U;
+static volatile uint32_t gTim4UpdateCount = 0U;
 static uint8_t gMeasurementReady = 1U;
+static uint8_t gMeasurementUpdated = 0U;
+static uint8_t gStreamEnabled = 1U;
+static uint8_t gOneShotArmed = 0U;
+static uint8_t gAutoSwitchEnabled = 1U;
+static uint8_t gAutoSwitchReady = 0U;
+static uint8_t gAutoDividerScore = 0U;
+static uint8_t gAutoDirectScore = 0U;
+static Tim2ClockPath_t gTim2ClockPath = TIM2_CLOCK_PATH_DIRECT;
+static UsbTxChunk_t gTxQueue[TX_QUEUE_DEPTH];
+static uint8_t gTxHead = 0U;
+static uint8_t gTxTail = 0U;
+static uint8_t gTxCount = 0U;
 
 /* USER CODE END PV */
 
@@ -77,12 +113,20 @@ static void MX_TIM4_Init(void);
 static void MX_TIM5_Init(void);
 /* USER CODE BEGIN PFP */
 static HAL_StatusTypeDef TIM2_ConfigExternalClock(void);
+static HAL_StatusTypeDef TIM2_ConfigInternalTriggerClock(void);
+static HAL_StatusTypeDef TIM2_SetClockPath(Tim2ClockPath_t path);
+static void ResetMeasurementWindowState(uint32_t nowMs);
+static void UpdateTim2ClockAutoMode(uint32_t nowMs);
 static void ApplyGateSelection(uint8_t gateIndex);
 static void UpdateGateLedLegend(void);
 static void HandlePcCommand(void);
 static void RunMeasurementWindow(uint32_t nowMs);
 static void ReportMeasurement(uint32_t nowMs);
+static void ProcessGuiStreamOutput(void);
 static void SendTerminalText(const char *text);
+static uint8_t QueueUsbChunk(const uint8_t *data, uint16_t len);
+static void PumpUsbTxQueue(void);
+static void EmitGuiSample(uint8_t oneShotTag);
 static void ToLowerInPlace(char *text);
 static void TrimInPlace(char *text);
 static void PrintStartupBanner(void);
@@ -101,6 +145,141 @@ static HAL_StatusTypeDef TIM2_ConfigExternalClock(void)
   sClockSourceConfig.ClockFilter = 0U;
 
   return HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig);
+}
+
+static HAL_StatusTypeDef TIM2_ConfigInternalTriggerClock(void)
+{
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_ITR3;
+
+  return HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig);
+}
+
+static void ResetMeasurementWindowState(uint32_t nowMs)
+{
+  gLastSampleTick = nowMs;
+  gPrevDutCount = __HAL_TIM_GET_COUNTER(&htim2);
+  gPrevRefCount = __HAL_TIM_GET_COUNTER(&htim5);
+}
+
+static HAL_StatusTypeDef TIM2_SetClockPath(Tim2ClockPath_t path)
+{
+  HAL_StatusTypeDef status = HAL_OK;
+
+  if (gTim2ClockPath == path)
+  {
+    return HAL_OK;
+  }
+
+  if (HAL_TIM_Base_Stop(&htim2) != HAL_OK)
+  {
+    return HAL_ERROR;
+  }
+
+  if (path == TIM2_CLOCK_PATH_DIVIDER)
+  {
+    status = TIM2_ConfigInternalTriggerClock();
+  }
+  else
+  {
+    status = TIM2_ConfigExternalClock();
+  }
+
+  if (status != HAL_OK)
+  {
+    (void)HAL_TIM_Base_Start(&htim2);
+    return status;
+  }
+
+  __HAL_TIM_SET_COUNTER(&htim2, 0U);
+  if (HAL_TIM_Base_Start(&htim2) != HAL_OK)
+  {
+    return HAL_ERROR;
+  }
+
+  gTim2ClockPath = path;
+  gClockSwitchCount++;
+  ResetMeasurementWindowState(HAL_GetTick());
+  gMeasurementUpdated = 0U;
+
+  return HAL_OK;
+}
+
+static void UpdateTim2ClockAutoMode(uint32_t nowMs)
+{
+  uint32_t updateCount = 0U;
+  uint32_t deltaUpdates = 0U;
+
+  if ((gMeasurementReady == 0U) || (gAutoSwitchEnabled == 0U) || (gAutoSwitchReady == 0U))
+  {
+    return;
+  }
+
+  if ((uint32_t)(nowMs - gLastAutoEvalTick) < AUTO_EVAL_PERIOD_MS)
+  {
+    return;
+  }
+
+  gLastAutoEvalTick = nowMs;
+  updateCount = gTim4UpdateCount;
+  deltaUpdates = updateCount - gLastTim4UpdateCount;
+  gLastTim4UpdateCount = updateCount;
+
+  if ((deltaUpdates >= AUTO_DIVIDER_MIN_UPDATES) && (deltaUpdates <= AUTO_DIVIDER_MAX_UPDATES))
+  {
+    if (gAutoDividerScore < 0xFFU)
+    {
+      gAutoDividerScore++;
+    }
+    gAutoDirectScore = 0U;
+
+    if ((gTim2ClockPath != TIM2_CLOCK_PATH_DIVIDER) && (gAutoDividerScore >= AUTO_TO_DIVIDER_HYST))
+    {
+      if (TIM2_SetClockPath(TIM2_CLOCK_PATH_DIVIDER) == HAL_OK)
+      {
+        SendTerminalText("[AUTO] tim2=divider(tim4)\r\n");
+      }
+      else
+      {
+        SendTerminalText("[WARN] auto-switch to divider failed\r\n");
+      }
+
+      gAutoDividerScore = 0U;
+      gAutoDirectScore = 0U;
+    }
+
+    return;
+  }
+
+  if (deltaUpdates == 0U)
+  {
+    if (gAutoDirectScore < 0xFFU)
+    {
+      gAutoDirectScore++;
+    }
+    gAutoDividerScore = 0U;
+
+    if ((gTim2ClockPath != TIM2_CLOCK_PATH_DIRECT) && (gAutoDirectScore >= AUTO_TO_DIRECT_HYST))
+    {
+      if (TIM2_SetClockPath(TIM2_CLOCK_PATH_DIRECT) == HAL_OK)
+      {
+        SendTerminalText("[AUTO] tim2=direct(pa0)\r\n");
+      }
+      else
+      {
+        SendTerminalText("[WARN] auto-switch to direct failed\r\n");
+      }
+
+      gAutoDividerScore = 0U;
+      gAutoDirectScore = 0U;
+    }
+
+    return;
+  }
+
+  gAutoDividerScore = 0U;
+  gAutoDirectScore = 0U;
 }
 
 static void UpdateGateLedLegend(void)
@@ -129,23 +308,122 @@ static void ApplyGateSelection(uint8_t gateIndex)
   }
 
   gGateIndex = gateIndex;
-  gLastSampleTick = HAL_GetTick();
-  gPrevDutCount = __HAL_TIM_GET_COUNTER(&htim2);
-  gPrevRefCount = __HAL_TIM_GET_COUNTER(&htim5);
+  ResetMeasurementWindowState(HAL_GetTick());
   UpdateGateLedLegend();
 }
 
 static void SendTerminalText(const char *text)
 {
+  const uint8_t *cursor = NULL;
+  size_t remaining = 0U;
+
   if (text == NULL)
   {
     return;
   }
 
-  if (CDC_Transmit_FS((uint8_t *)text, (uint16_t)strlen(text)) == USBD_BUSY)
+  cursor = (const uint8_t *)text;
+  remaining = strlen(text);
+
+  while (remaining > 0U)
   {
-    gUsbBusyCount++;
+    uint16_t chunkLen = (remaining > CUSTOM_HID_REPORT_SIZE) ? CUSTOM_HID_REPORT_SIZE : (uint16_t)remaining;
+
+    if (QueueUsbChunk(cursor, chunkLen) == 0U)
+    {
+      break;
+    }
+
+    cursor += chunkLen;
+    remaining -= chunkLen;
   }
+
+  PumpUsbTxQueue();
+}
+
+static uint8_t QueueUsbChunk(const uint8_t *data, uint16_t len)
+{
+  if ((data == NULL) || (len == 0U) || (len > CUSTOM_HID_REPORT_SIZE))
+  {
+    return 0U;
+  }
+
+  if (gTxCount >= TX_QUEUE_DEPTH)
+  {
+    gTxDropCount++;
+    return 0U;
+  }
+
+  gTxQueue[gTxTail].len = len;
+  (void)memcpy(gTxQueue[gTxTail].payload, data, len);
+  gTxTail = (uint8_t)((gTxTail + 1U) % TX_QUEUE_DEPTH);
+  gTxCount++;
+
+  return 1U;
+}
+
+static void PumpUsbTxQueue(void)
+{
+  while (gTxCount > 0U)
+  {
+    uint8_t status = CDC_Transmit_FS(gTxQueue[gTxHead].payload, gTxQueue[gTxHead].len);
+
+    if (status == (uint8_t)USBD_OK)
+    {
+      gTxHead = (uint8_t)((gTxHead + 1U) % TX_QUEUE_DEPTH);
+      gTxCount--;
+      continue;
+    }
+
+    if (status == (uint8_t)USBD_BUSY)
+    {
+      gUsbBusyCount++;
+      break;
+    }
+
+    /* Drop the oldest packet on hard failure to avoid permanent queue lockup. */
+    gTxDropCount++;
+    gTxHead = (uint8_t)((gTxHead + 1U) % TX_QUEUE_DEPTH);
+    gTxCount--;
+  }
+}
+
+static void EmitGuiSample(uint8_t oneShotTag)
+{
+  char line[96];
+
+  (void)snprintf(line,
+                 sizeof(line),
+                 "@%c,%lu,%lu,%lu,%u\r\n",
+                 (oneShotTag != 0U) ? 'T' : 'S',
+                 (unsigned long)gSampleSequence++,
+                 (unsigned long)gLastMeasurementTick,
+                 (unsigned long)gMeasuredFrequencyHz,
+                 (unsigned int)gGateIndex);
+  SendTerminalText(line);
+}
+
+static void ProcessGuiStreamOutput(void)
+{
+  if (gMeasurementUpdated == 0U)
+  {
+    return;
+  }
+
+  if (gOneShotArmed != 0U)
+  {
+    EmitGuiSample(1U);
+    gOneShotArmed = 0U;
+    gMeasurementUpdated = 0U;
+    return;
+  }
+
+  if (gStreamEnabled != 0U)
+  {
+    EmitGuiSample(0U);
+  }
+
+  gMeasurementUpdated = 0U;
 }
 
 static void ToLowerInPlace(char *text)
@@ -191,18 +469,19 @@ static void TrimInPlace(char *text)
 
 static void PrintStartupBanner(void)
 {
-  char line[64];
+  char line[112];
 
   (void)snprintf(line,
                  sizeof(line),
-                 "\r\nGate HID ready. g0.1 | g1 | g10 | help\r\n");
+                 "\r\nGate HID ready. g0.1 | g1 | g10 | stream on/off | trig one | mode auto\r\n");
   SendTerminalText(line);
 }
 
 static void HandlePcCommand(void)
 {
   char cmd[64];
-  char line[128];
+  char line[160];
+  const char *clockMode = NULL;
 
   if (CDC_ReadLine(cmd, sizeof(cmd)) == 0U)
   {
@@ -230,21 +509,82 @@ static void HandlePcCommand(void)
     ApplyGateSelection(2U);
     SendTerminalText("[PC] gate=10s\r\n");
   }
+  else if ((strcmp(cmd, "stream on") == 0) || (strcmp(cmd, "stream 1") == 0) || (strcmp(cmd, "stream=1") == 0))
+  {
+    gStreamEnabled = 1U;
+    SendTerminalText("[PC] stream=on\r\n");
+  }
+  else if ((strcmp(cmd, "stream off") == 0) || (strcmp(cmd, "stream 0") == 0) || (strcmp(cmd, "stream=0") == 0))
+  {
+    gStreamEnabled = 0U;
+    SendTerminalText("[PC] stream=off\r\n");
+  }
+  else if ((strcmp(cmd, "trig one") == 0) || (strcmp(cmd, "trigger one") == 0) ||
+           (strcmp(cmd, "oneshot") == 0) || (strcmp(cmd, "one-shot") == 0))
+  {
+    gOneShotArmed = 1U;
+    SendTerminalText("[PC] one-shot=armed\r\n");
+  }
+  else if ((strcmp(cmd, "trig cancel") == 0) || (strcmp(cmd, "trigger cancel") == 0))
+  {
+    gOneShotArmed = 0U;
+    SendTerminalText("[PC] one-shot=cancelled\r\n");
+  }
+  else if ((strcmp(cmd, "mode auto") == 0) || (strcmp(cmd, "mode=auto") == 0))
+  {
+    gAutoSwitchEnabled = 1U;
+    gAutoDividerScore = 0U;
+    gAutoDirectScore = 0U;
+    gLastAutoEvalTick = HAL_GetTick();
+    gLastTim4UpdateCount = gTim4UpdateCount;
+    SendTerminalText("[PC] mode=auto\r\n");
+  }
+  else if ((strcmp(cmd, "mode direct") == 0) || (strcmp(cmd, "mode=direct") == 0))
+  {
+    gAutoSwitchEnabled = 0U;
+    if (TIM2_SetClockPath(TIM2_CLOCK_PATH_DIRECT) == HAL_OK)
+    {
+      SendTerminalText("[PC] mode=direct\r\n");
+    }
+    else
+    {
+      SendTerminalText("[WARN] mode direct failed\r\n");
+    }
+  }
+  else if ((strcmp(cmd, "mode divider") == 0) || (strcmp(cmd, "mode=divider") == 0))
+  {
+    gAutoSwitchEnabled = 0U;
+    if ((gAutoSwitchReady == 0U) || (TIM2_SetClockPath(TIM2_CLOCK_PATH_DIVIDER) != HAL_OK))
+    {
+      SendTerminalText("[WARN] mode divider unavailable\r\n");
+    }
+    else
+    {
+      SendTerminalText("[PC] mode=divider\r\n");
+    }
+  }
   else if (strcmp(cmd, "status") == 0)
   {
+    clockMode = (gTim2ClockPath == TIM2_CLOCK_PATH_DIVIDER) ? "div" : "dir";
     (void)snprintf(line,
                    sizeof(line),
-                   "[S]f=%lu g=%s s=%lu i=%lu b=%lu\r\n",
+                   "[S]f=%lu g=%s s=%lu i=%lu b=%lu q=%lu st=%u trig=%u m=%s a=%u sw=%lu\r\n",
                    (unsigned long)gMeasuredFrequencyHz,
                    kGateTimeLabel[gGateIndex],
                    (unsigned long)gMeasurementCount,
                    (unsigned long)gInvalidWindowCount,
-                   (unsigned long)gUsbBusyCount);
+                   (unsigned long)gUsbBusyCount,
+                   (unsigned long)gTxDropCount,
+                   (unsigned int)gStreamEnabled,
+                   (unsigned int)gOneShotArmed,
+                   clockMode,
+                   (unsigned int)gAutoSwitchEnabled,
+                   (unsigned long)gClockSwitchCount);
     SendTerminalText(line);
   }
   else if ((strcmp(cmd, "help") == 0) || (strcmp(cmd, "?") == 0))
   {
-    SendTerminalText("Commands: g0.1 | g1 | g10 | status | help\r\n");
+    SendTerminalText("Commands: g0.1 | g1 | g10 | stream on/off | trig one | mode auto/direct/divider | status | help\r\n");
   }
   else if (cmd[0] != '\0')
   {
@@ -286,11 +626,18 @@ static void RunMeasurementWindow(uint32_t nowMs)
   numerator = ((uint64_t)deltaDut * (uint64_t)gRefTimerHz) + ((uint64_t)deltaRef / 2ULL);
   gMeasuredFrequencyHz = (uint32_t)(numerator / (uint64_t)deltaRef);
   gMeasurementCount++;
+  gLastMeasurementTick = nowMs;
+  gMeasurementUpdated = 1U;
 }
 
 static void ReportMeasurement(uint32_t nowMs)
 {
   char line[128];
+
+  if (gStreamEnabled != 0U)
+  {
+    return;
+  }
 
   if ((uint32_t)(nowMs - gLastReportTick) < 1000U)
   {
@@ -356,6 +703,18 @@ int main(void)
     gMeasurementReady = 0U;
   }
 
+  if (HAL_TIM_Base_Start_IT(&htim4) == HAL_OK)
+  {
+    gAutoSwitchReady = 1U;
+    gLastTim4UpdateCount = 0U;
+    gLastAutoEvalTick = HAL_GetTick();
+  }
+  else
+  {
+    gAutoSwitchReady = 0U;
+    SendTerminalText("\r\n[WARN] TIM4 divider path unavailable; auto-switch disabled.\r\n");
+  }
+
   if (HAL_TIM_Base_Start(&htim5) != HAL_OK)
   {
     gMeasurementReady = 0U;
@@ -387,10 +746,13 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     HandlePcCommand();
+    PumpUsbTxQueue();
 
     if (gMeasurementReady != 0U)
     {
+      UpdateTim2ClockAutoMode(nowMs);
       RunMeasurementWindow(nowMs);
+      ProcessGuiStreamOutput();
       ReportMeasurement(nowMs);
     }
   }
@@ -504,41 +866,31 @@ static void MX_TIM4_Init(void)
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
-  TIM_OC_InitTypeDef sConfigOC = {0};
 
   /* USER CODE BEGIN TIM4_Init 1 */
 
   /* USER CODE END TIM4_Init 1 */
   htim4.Instance = TIM4;
-  htim4.Init.Prescaler = 9599;
+  htim4.Init.Prescaler = 0;
   htim4.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim4.Init.Period = 199;
+  htim4.Init.Period = 19999;
   htim4.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim4.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim4) != HAL_OK)
   {
     Error_Handler();
   }
-  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_TI1;
+  sClockSourceConfig.ClockPolarity = TIM_CLOCKPOLARITY_NONINVERTED;
+  sClockSourceConfig.ClockPrescaler = TIM_CLOCKPRESCALER_DIV1;
+  sClockSourceConfig.ClockFilter = 0;
   if (HAL_TIM_ConfigClockSource(&htim4, &sClockSourceConfig) != HAL_OK)
   {
     Error_Handler();
   }
-  if (HAL_TIM_PWM_Init(&htim4) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_UPDATE;
   sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
   if (HAL_TIMEx_MasterConfigSynchronization(&htim4, &sMasterConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 100;
-  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
-  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  if (HAL_TIM_PWM_ConfigChannel(&htim4, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
   {
     Error_Handler();
   }
@@ -620,7 +972,7 @@ static void MX_GPIO_Init(void)
 
   /*Configure GPIO pin : PA0 */
   GPIO_InitStruct.Pin = GPIO_PIN_0;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
@@ -636,6 +988,14 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  if (htim->Instance == TIM4)
+  {
+    gTim4UpdateCount++;
+  }
+}
+
 /* USER CODE END 4 */
 
 /**
