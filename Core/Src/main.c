@@ -55,11 +55,15 @@ typedef enum
 #define AUTO_TO_DIRECT_HYST  3U
 #define AUTO_DIVIDER_MIN_UPDATES 6U
 #define AUTO_DIVIDER_MAX_UPDATES 14U
+#define GATE_BUTTON_DEBOUNCE_MS 30U
 
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
+#define GATE_BUTTON_PORT GPIOB
+#define GATE_BUTTON_PIN GPIO_PIN_7
+#define GATE_BUTTON_PRESSED GPIO_PIN_RESET
 
 /* USER CODE END PM */
 
@@ -102,6 +106,9 @@ static UsbTxChunk_t gTxQueue[TX_QUEUE_DEPTH];
 static uint8_t gTxHead = 0U;
 static uint8_t gTxTail = 0U;
 static uint8_t gTxCount = 0U;
+static uint8_t gButtonRawState = 1U;
+static uint8_t gButtonStableState = 1U;
+static uint32_t gButtonDebounceTick = 0U;
 
 /* USER CODE END PV */
 
@@ -118,6 +125,7 @@ static HAL_StatusTypeDef TIM2_SetClockPath(Tim2ClockPath_t path);
 static void ResetMeasurementWindowState(uint32_t nowMs);
 static void UpdateTim2ClockAutoMode(uint32_t nowMs);
 static void ApplyGateSelection(uint8_t gateIndex);
+static void HandleGateButton(uint32_t nowMs);
 static void UpdateGateLedLegend(void);
 static void HandlePcCommand(void);
 static void RunMeasurementWindow(uint32_t nowMs);
@@ -312,6 +320,39 @@ static void ApplyGateSelection(uint8_t gateIndex)
   UpdateGateLedLegend();
 }
 
+static void HandleGateButton(uint32_t nowMs)
+{
+  uint8_t rawState = 0U;
+  char line[40];
+
+  rawState = (HAL_GPIO_ReadPin(GATE_BUTTON_PORT, GATE_BUTTON_PIN) == GPIO_PIN_SET) ? 1U : 0U;
+
+  if (rawState != gButtonRawState)
+  {
+    gButtonRawState = rawState;
+    gButtonDebounceTick = nowMs;
+  }
+
+  if ((uint32_t)(nowMs - gButtonDebounceTick) < GATE_BUTTON_DEBOUNCE_MS)
+  {
+    return;
+  }
+
+  if (rawState == gButtonStableState)
+  {
+    return;
+  }
+
+  gButtonStableState = rawState;
+
+  if (gButtonStableState == (uint8_t)GATE_BUTTON_PRESSED)
+  {
+    ApplyGateSelection((uint8_t)((gGateIndex + 1U) % GATE_TIME_COUNT));
+    (void)snprintf(line, sizeof(line), "[BTN] gate=%s\r\n", kGateTimeLabel[gGateIndex]);
+    SendTerminalText(line);
+  }
+}
+
 static void SendTerminalText(const char *text)
 {
   const uint8_t *cursor = NULL;
@@ -469,11 +510,11 @@ static void TrimInPlace(char *text)
 
 static void PrintStartupBanner(void)
 {
-  char line[112];
+  char line[140];
 
   (void)snprintf(line,
                  sizeof(line),
-                 "\r\nGate HID ready. g0.1 | g1 | g10 | stream on/off | trig one | mode auto\r\n");
+                 "\r\nGate HID ready. g0.1 | g1 | g10 | PB7 short-press cycles gate | stream on/off | trig one | mode auto\r\n");
   SendTerminalText(line);
 }
 
@@ -731,6 +772,10 @@ int main(void)
     SendTerminalText("\r\n[WARN] Timer init failed; HID control only.\r\n");
   }
 
+  gButtonRawState = (HAL_GPIO_ReadPin(GATE_BUTTON_PORT, GATE_BUTTON_PIN) == GPIO_PIN_SET) ? 1U : 0U;
+  gButtonStableState = gButtonRawState;
+  gButtonDebounceTick = HAL_GetTick();
+
   gLastReportTick = HAL_GetTick();
   PrintStartupBanner();
 
@@ -745,6 +790,7 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    HandleGateButton(nowMs);
     HandlePcCommand();
     PumpUsbTxQueue();
 
@@ -975,6 +1021,12 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PB7 */
+  GPIO_InitStruct.Pin = GPIO_PIN_7;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PD12 PD13 PD14 PD15 */
   GPIO_InitStruct.Pin = GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15;
