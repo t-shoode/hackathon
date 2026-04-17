@@ -26,6 +26,6 @@
 ../USB_DEVICE/Target/usbd_conf.c:574:20:USBD_LL_PrepareReceive	32	static
 ../USB_DEVICE/Target/usbd_conf.c:592:10:USBD_LL_GetRxDataSize	16	static
 ../USB_DEVICE/Target/usbd_conf.c:618:7:USBD_static_malloc	16	static
-../USB_DEVICE/Target/usbd_conf.c:629:6:USBD_static_free	16	static
-../USB_DEVICE/Target/usbd_conf.c:639:6:USBD_LL_Delay	16	static
-../USB_DEVICE/Target/usbd_conf.c:649:20:USBD_Get_USB_Status	24	static
+../USB_DEVICE/Target/usbd_conf.c:630:6:USBD_static_free	16	static
+../USB_DEVICE/Target/usbd_conf.c:640:6:USBD_LL_Delay	16	static
+../USB_DEVICE/Target/usbd_conf.c:650:20:USBD_Get_USB_Status	24	static
